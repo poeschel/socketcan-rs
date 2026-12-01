@@ -730,8 +730,6 @@ struct CtrlBuf([u8; CTRL_BUF_SIZE]);
 /// Returns `InvalidData` if the kernel sets `MSG_CTRUNC`, indicating the
 /// ancillary buffer was too small to hold all delivered cmsgs.
 fn recvmsg_with_ctrl(fd: RawFd, frame_buf: &mut [u8]) -> IoResult<(usize, CanTimestamps)> {
-    use crate::timestamp::{timespec_to_duration, timespec_to_system_time};
-
     let mut iov = libc::iovec {
         iov_base: frame_buf.as_mut_ptr() as *mut libc::c_void,
         iov_len: frame_buf.len(),
@@ -759,45 +757,75 @@ fn recvmsg_with_ctrl(fd: RawFd, frame_buf: &mut [u8]) -> IoResult<(usize, CanTim
         ));
     }
 
+    let mut ts = CanTimestamps::default();
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is non-null and was produced by CMSG_FIRSTHDR /
+        // CMSG_NXTHDR over `msg`, whose control buffer is still alive.
+        unsafe { parse_timestamp_cmsg(cmsg, &mut ts) };
+        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+    }
+
+    Ok((n as usize, ts))
+}
+
+/// Folds one `SOL_SOCKET` timestamp control message into `ts`.
+///
+/// Handles `SO_TIMESTAMPNS` and `SO_TIMESTAMPING`; any other cmsg (or one too
+/// short for its payload) is ignored and `false` is returned.
+///
+/// # Safety
+///
+/// `cmsg` must point to a valid `cmsghdr` inside a live control buffer, as
+/// returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
+pub(crate) unsafe fn parse_timestamp_cmsg(
+    cmsg: *const libc::cmsghdr,
+    ts: &mut CanTimestamps,
+) -> bool {
+    use crate::timestamp::{timespec_to_duration, timespec_to_system_time};
+
     // Minimum cmsg_len for the two payload types we accept. A shorter cmsg
     // means the payload is truncated; skip rather than reading past it.
     let ns_min = unsafe { libc::CMSG_LEN(size_of::<libc::timespec>() as u32) } as usize;
     let scm_min = unsafe { libc::CMSG_LEN((3 * size_of::<libc::timespec>()) as u32) } as usize;
 
-    let mut ts = CanTimestamps::default();
-    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-
-    while !cmsg.is_null() {
-        let (level, typ, len) = unsafe {
-            (
-                (*cmsg).cmsg_level,
-                (*cmsg).cmsg_type,
-                (*cmsg).cmsg_len as usize,
-            )
-        };
-        let data = unsafe { libc::CMSG_DATA(cmsg) };
-        match (level, typ) {
-            (SOL_SOCKET, libc::SO_TIMESTAMPNS) if len >= ns_min => {
-                let timespec = unsafe { ptr::read_unaligned(data.cast::<libc::timespec>()) };
-                ts.socket = Some(timespec_to_system_time(timespec));
-            }
-            (SOL_SOCKET, libc::SO_TIMESTAMPING) if len >= scm_min => {
-                // scm_timestamping: [timespec; 3]
-                // [0] = RX_SOFTWARE (sw), [1] deprecated (zero), [2] = HW
-                let tss = unsafe { ptr::read_unaligned(data.cast::<[libc::timespec; 3]>()) };
-                if tss[0].tv_sec != 0 || tss[0].tv_nsec != 0 {
-                    ts.sw = Some(timespec_to_system_time(tss[0]));
-                }
-                if tss[2].tv_sec != 0 || tss[2].tv_nsec != 0 {
-                    ts.hw = Some(timespec_to_duration(tss[2]));
-                }
-            }
-            _ => {}
+    // SAFETY: the caller guarantees `cmsg` points to a valid header.
+    let (level, typ, len) = unsafe {
+        (
+            (*cmsg).cmsg_level,
+            (*cmsg).cmsg_type,
+            // usize on glibc, u32 on musl.
+            #[allow(clippy::unnecessary_cast)]
+            {
+                (*cmsg).cmsg_len as usize
+            },
+        )
+    };
+    let data = unsafe { libc::CMSG_DATA(cmsg) };
+    match (level, typ) {
+        (SOL_SOCKET, libc::SO_TIMESTAMPNS) if len >= ns_min => {
+            // SAFETY: `len` covers one timespec; read_unaligned tolerates
+            // the cmsg data alignment.
+            let timespec = unsafe { ptr::read_unaligned(data.cast::<libc::timespec>()) };
+            ts.socket = Some(timespec_to_system_time(timespec));
+            true
         }
-        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+        (SOL_SOCKET, libc::SO_TIMESTAMPING) if len >= scm_min => {
+            // scm_timestamping: [timespec; 3]
+            // [0] = RX_SOFTWARE (sw), [1] deprecated (zero), [2] = HW
+            // SAFETY: `len` covers three timespecs.
+            let tss = unsafe { ptr::read_unaligned(data.cast::<[libc::timespec; 3]>()) };
+            if tss[0].tv_sec != 0 || tss[0].tv_nsec != 0 {
+                ts.sw = Some(timespec_to_system_time(tss[0]));
+            }
+            if tss[2].tv_sec != 0 || tss[2].tv_nsec != 0 {
+                ts.hw = Some(timespec_to_duration(tss[2]));
+            }
+            true
+        }
+        _ => false,
     }
-
-    Ok((n as usize, ts))
 }
 
 // ===== CanSocket =====
