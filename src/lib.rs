@@ -60,14 +60,15 @@
 //!
 //! # Other CAN protocols: J1939, ISO-TP, BCM
 //!
-//! The socket types here speak `CAN_RAW`, reading and writing whole CAN
-//! frames. The kernel's other CAN protocols are not frame-shaped — an ISO-TP
-//! or J1939 socket carries a reassembled payload, a BCM socket its own
-//! message structs — so this crate does not wrap them: a socket type built
-//! around [`CanFrame`] would misread every message.
+//! While [`CanSocket`] and [`CanFdSocket`] speak `CAN_RAW` (reading and
+//! writing whole CAN frames), the optional **j1939** feature adds
+//! `J1939Socket`, a wrapper for Linux kernel SAE J1939 datagram sockets.
+//! Prefer it over opening a `CAN_J1939` socket by hand: it binds, sends and
+//! receives datagrams, reads the error queue, and reports a truncated
+//! transport-protocol payload.
 //!
-//! What it does provide is the pieces a separate crate needs to implement
-//! one of them:
+//! For other non-frame protocols like ISO-TP or BCM, this crate provides the
+//! foundational pieces needed:
 //!
 //! * [`CanAddr`] builds any `sockaddr_can`, the J1939 and ISO-TP fields
 //!   included, and hands it to the kernel as a `socket2::SockAddr`
@@ -89,29 +90,33 @@
 //!   [`timespec_to_duration()`](timestamp::timespec_to_duration) convert the
 //!   timestamps in an `SCM_TIMESTAMPNS`/`SCM_TIMESTAMPING` control message,
 //!   for code running its own `recvmsg()`, into a [`CanTimestamps`].
-//! * And if you implement the transport over `CAN_RAW` yourself rather than
-//!   using the kernel module — a common choice for J1939, since it puts the
-//!   segmentation under your control — then the frame, identifier, filter
-//!   and error-decoding types here are the whole toolkit already.
+//! * And if you implement a transport over `CAN_RAW` yourself rather than
+//!   using the kernel module, the frame, identifier, filter and
+//!   error-decoding types here are the whole toolkit already.
 //!
-//! Opening such a socket is three steps: create it with the protocol you
-//! want, as a datagram socket, and bind the address.
+//! Opening an ISO-TP or BCM socket is three steps: create it with the protocol
+//! you want, as a datagram socket, and bind the address.
 //!
 //! ```no_run
 //! use socket2::{Domain, Protocol, Socket, Type};
 //! use socketcan::{
 //!     CanAddr,
-//!     addr::{AF_CAN, J1939_NO_ADDR, J1939_NO_NAME, J1939_NO_PGN},
-//!     socket::CAN_J1939,
+//!     addr::AF_CAN,
+//!     StandardId,
+//!     socket::CAN_ISOTP,
 //! };
 //!
 //! # fn main() -> std::io::Result<()> {
-//! let addr = CanAddr::from_iface_j1939("can0", J1939_NO_NAME, J1939_NO_PGN, J1939_NO_ADDR)?;
+//! let addr = CanAddr::from_iface_isotp(
+//!     "can0",
+//!     StandardId::new(0x123).unwrap(),
+//!     StandardId::new(0x321).unwrap(),
+//! )?;
 //!
 //! let sock = Socket::new_raw(
 //!     Domain::from(AF_CAN),
 //!     Type::DGRAM,
-//!     Some(Protocol::from(CAN_J1939)),
+//!     Some(Protocol::from(CAN_ISOTP)),
 //! )?;
 //! sock.bind(&addr.into_sock_addr())?;
 //! # Ok(())
@@ -150,6 +155,12 @@
 //!
 //! * **smol** -
 //!   Include support for async/await using [smol](https://crates.io/crates/smol).
+//!
+//! * **j1939** -
+//!   SAE J1939 datagram sockets on the Linux kernel's `CAN_J1939` stack: the
+//!   `j1939` module with `J1939Socket`, filters, PGN helpers and address
+//!   claiming, plus async wrappers when **tokio** or **smol** is enabled.
+//!   Needs the `can_j1939` kernel module (Linux 5.4+).
 //!
 //! * **serde** -
 //!   Implement [serde](https://crates.io/crates/serde)'s `Serialize` and
@@ -217,6 +228,14 @@ pub mod dump;
 
 pub mod socket;
 pub use socket::{CanFdSocket, CanFilter, CanSocket, ShouldRetry, Socket, SocketOptions};
+
+#[cfg(feature = "j1939")]
+pub mod j1939;
+#[cfg(feature = "j1939")]
+pub use j1939::{
+    J1939_FILTER_MAX, J1939_MAX_ETP_PACKET_SIZE, J1939_MAX_TP_PACKET_SIZE, J1939Errqueue,
+    J1939ErrqueueKind, J1939Filter, J1939Recv, J1939RecvMeta, J1939Socket, Pgn,
+};
 
 pub mod timestamp;
 // The `SOF_TIMESTAMPING_*` flags are deliberately not re-exported here: they
