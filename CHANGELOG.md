@@ -2,6 +2,21 @@
 
 The change log for the Rust [socketcan](https://crates.io/crates/socketcan) library.
 
+## [Unreleased]
+
+- The tokio wrappers use `AsyncFd::register` instead of `AsyncFd::new`, which tokio 1.53.3 deprecated as unsound. The `tokio` feature now requires tokio 1.53.3.
+- Added the `j1939` feature (off by default) with `J1939Socket`, a Linux `CAN_J1939` datagram socket. The kernel segments and reassembles datagrams (BAM, TP, and ETP for unicast) and keeps the NAME-to-address table.
+    - `send`/`send_to`, and `recv`/`recv_from`, which report a short buffer via `J1939Recv::truncated`
+    - `recv_meta` returns `J1939RecvMeta` with destination address/NAME, priority and receive timestamps, so broadcasts can be told apart from unicast
+    - `recv_err` reads `SO_J1939_ERRQUEUE` notices (`J1939Errqueue`, `J1939ErrqueueKind`)
+    - `send_address_claim`, plus documentation of the address-claiming flow
+    - broadcast, priority, promiscuous and error-queue options
+- Added `J1939Filter` with a builder (`any().with_pgn(..).with_addr(..).with_name(..)`), `address_claiming()`, and `J1939_FILTER_MAX` (512)
+- Added `Pgn`, an optional validated PGN helper (range and PDU1 PS-byte check, PF/PS/DP/EDP accessors)
+- Added the constants `J1939_PGN_REQUEST`, `J1939_PGN_ADDRESS_CLAIMED`, `J1939_PGN_ADDRESS_COMMANDED`, `J1939_PGN_PDU1_MAX`, `J1939_PGN_MAX`, `J1939_MAX_TP_PACKET_SIZE` (1785, also the broadcast limit) and `J1939_MAX_ETP_PACKET_SIZE`
+- Added `timestamp::SOF_TIMESTAMPING_OPT_ID`, `SOF_TIMESTAMPING_TX_SCHED` and `SOF_TIMESTAMPING_TX_ACK`
+- With `j1939`, added `tokio::J1939Socket` and `smol::J1939Socket`. Their `send`/`send_to` hand over the whole datagram even when the kernel takes a large non-blocking (ETP) send only in parts; `recv_err` wakes on the error queue
+
 ## [Version 4.0.0](https://github.com/socketcan-rs/socketcan-rs/compare/v3.6.2..v4.0.0)  (2026-09-05)
 
 - Bumped MSRV to v1.89.0

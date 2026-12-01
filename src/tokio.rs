@@ -46,6 +46,20 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Registers `sock` with the tokio reactor.
+///
+/// Replaces the deprecated `AsyncFd::new`, which tokio marked unsound
+/// because nothing guaranteed that the descriptor stays the same.
+fn register<T: AsRawFd>(sock: T) -> IoResult<AsyncFd<T>> {
+    // SAFETY: `register` requires that `sock.as_raw_fd()` is open and returns
+    // the same descriptor until the `AsyncFd` is dropped or `into_inner` is
+    // called. The socket types here own their descriptor (an `OwnedFd` or a
+    // `socket2::Socket`) and `as_raw_fd` returns it unchanged. The wrappers
+    // never hand out `&mut T`; internally it is only used to read and write,
+    // so the socket cannot be replaced while registered.
+    unsafe { AsyncFd::register(sock) }.map_err(Into::into)
+}
+
 /// An asynchronous I/O wrapped CanSocket
 #[derive(Debug)]
 pub struct AsyncCanSocket<T: Socket>(AsyncFd<T>);
@@ -55,21 +69,21 @@ impl<T: Socket + From<OwnedFd>> AsyncCanSocket<T> {
     pub fn open(ifname: &str) -> IoResult<Self> {
         let sock = T::open(ifname)?;
         sock.set_nonblocking(true)?;
-        Ok(Self(AsyncFd::new(sock)?))
+        Ok(Self(register(sock)?))
     }
 
     /// Open CAN device by kernel interface number
     pub fn open_if(ifindex: u32) -> IoResult<Self> {
         let sock = T::open_iface(ifindex)?;
         sock.set_nonblocking(true)?;
-        Ok(Self(AsyncFd::new(sock)?))
+        Ok(Self(register(sock)?))
     }
 
     /// Open a CAN socket by address
     pub fn open_addr(addr: &CanAddr) -> IoResult<Self> {
         let sock = T::open_addr(addr)?;
         sock.set_nonblocking(true)?;
-        Ok(Self(AsyncFd::new(sock)?))
+        Ok(Self(register(sock)?))
     }
 }
 
@@ -442,6 +456,320 @@ impl AsyncWrite for CanFdSocket {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+
+#[cfg(feature = "j1939")]
+pub use self::j1939_socket::{AsyncJ1939Socket, J1939Socket};
+
+/// tokio wrapper for [`crate::j1939::J1939Socket`] (feature `j1939`).
+#[cfg(feature = "j1939")]
+mod j1939_socket {
+    use super::*;
+    use std::os::unix::io::{AsFd, BorrowedFd};
+
+    /// An asynchronous I/O wrapped [`J1939Socket`](crate::j1939::J1939Socket) for Tokio.
+    ///
+    /// [`send`](Self::send) and [`send_to`](Self::send_to) always hand the whole
+    /// datagram to the kernel. On a non-blocking socket the kernel may accept a
+    /// large (ETP) payload only in parts; the wrapper sends the rest itself and
+    /// serializes concurrent sends, so parts of two datagrams never interleave.
+    #[derive(Debug)]
+    pub struct AsyncJ1939Socket {
+        io: AsyncFd<crate::j1939::J1939Socket>,
+        send_lock: tokio::sync::Mutex<()>,
+    }
+
+    /// An asynchronous J1939 socket.
+    pub type J1939Socket = AsyncJ1939Socket;
+
+    impl AsyncJ1939Socket {
+        /// Creates an unbound asynchronous J1939 socket.
+        pub fn new() -> IoResult<Self> {
+            let sock = crate::j1939::J1939Socket::new()?;
+            sock.set_nonblocking(true)?;
+            Self::wrap(sock)
+        }
+
+        /// Opens an asynchronous J1939 socket bound to the specified interface,
+        /// NAME, PGN, and address.
+        pub fn open(ifname: &str, name: u64, pgn: u32, addr: u8) -> IoResult<Self> {
+            let sock = crate::j1939::J1939Socket::open(ifname, name, pgn, addr)?;
+            sock.set_nonblocking(true)?;
+            Self::wrap(sock)
+        }
+
+        /// Opens an asynchronous J1939 socket bound to the specified [`CanAddr`].
+        pub fn open_addr(addr: &CanAddr) -> IoResult<Self> {
+            let sock = crate::j1939::J1939Socket::open_addr(addr)?;
+            sock.set_nonblocking(true)?;
+            Self::wrap(sock)
+        }
+
+        /// Creates an asynchronous J1939 socket from a synchronous socket.
+        pub fn from_socket(sock: crate::j1939::J1939Socket) -> IoResult<Self> {
+            sock.set_nonblocking(true)?;
+            Self::wrap(sock)
+        }
+
+        fn wrap(sock: crate::j1939::J1939Socket) -> IoResult<Self> {
+            Ok(Self {
+                io: register(sock)?,
+                send_lock: tokio::sync::Mutex::new(()),
+            })
+        }
+
+        /// Binds the socket to a local address.
+        ///
+        /// Not async: binding a CAN socket does not block. See
+        /// [`crate::j1939::J1939Socket::bind`].
+        pub fn bind(&self, addr: &CanAddr) -> IoResult<()> {
+            self.io.get_ref().bind(addr)
+        }
+
+        /// Sets the default destination for [`Self::send`].
+        ///
+        /// Not async: connecting a J1939 socket only records the peer. See
+        /// [`crate::j1939::J1939Socket::connect`].
+        pub fn connect(&self, addr: &CanAddr) -> IoResult<()> {
+            self.io.get_ref().connect(addr)
+        }
+
+        /// Asynchronously sends a datagram to the connected peer address.
+        ///
+        /// Returns once the kernel has taken the whole of `buf`; see the type
+        /// docs for large payloads.
+        pub async fn send(&self, buf: &[u8]) -> IoResult<usize> {
+            let _guard = self.send_lock.lock().await;
+            let mut off = 0;
+            loop {
+                let n = self
+                    .io
+                    .async_io(Interest::WRITABLE, |inner| inner.send(&buf[off..]))
+                    .await?;
+                off = crate::j1939::advance_send(off, n, buf.len())?;
+                if off == buf.len() {
+                    return Ok(off);
+                }
+            }
+        }
+
+        /// Asynchronously sends a datagram to the specified destination address.
+        ///
+        /// Returns once the kernel has taken the whole of `buf`; see the type
+        /// docs for large payloads.
+        pub async fn send_to(&self, buf: &[u8], addr: &CanAddr) -> IoResult<usize> {
+            let _guard = self.send_lock.lock().await;
+            let mut off = 0;
+            loop {
+                let n = self
+                    .io
+                    .async_io(Interest::WRITABLE, |inner| inner.send_to(&buf[off..], addr))
+                    .await?;
+                off = crate::j1939::advance_send(off, n, buf.len())?;
+                if off == buf.len() {
+                    return Ok(off);
+                }
+            }
+        }
+
+        /// Asynchronously receives a datagram from the socket.
+        ///
+        /// See [`crate::j1939::J1939Socket::recv`] for truncation.
+        pub async fn recv(&self, buf: &mut [u8]) -> IoResult<crate::j1939::J1939Recv> {
+            self.io
+                .async_io(Interest::READABLE, |inner| inner.recv(buf))
+                .await
+        }
+
+        /// Asynchronously receives a datagram from the socket, returning the
+        /// bytes received and the sender's address.
+        ///
+        /// See [`crate::j1939::J1939Socket::recv_from`] for truncation and for why
+        /// `CanAddr` equality does not compare J1939 fields.
+        pub async fn recv_from(
+            &self,
+            buf: &mut [u8],
+        ) -> IoResult<(crate::j1939::J1939Recv, CanAddr)> {
+            self.io
+                .async_io(Interest::READABLE, |inner| inner.recv_from(buf))
+                .await
+        }
+
+        /// Asynchronously receives a datagram with destination, priority and
+        /// timestamps.
+        ///
+        /// See [`crate::j1939::J1939Socket::recv_meta`].
+        pub async fn recv_meta(&self, buf: &mut [u8]) -> IoResult<crate::j1939::J1939RecvMeta> {
+            self.io
+                .async_io(Interest::READABLE, |inner| inner.recv_meta(buf))
+                .await
+        }
+
+        /// Attempts to send a datagram without blocking.
+        ///
+        /// Unlike [`Self::send`] this is a single `send()`: a large payload may
+        /// be taken only in part, and the caller must send the remainder (see
+        /// [`crate::j1939::J1939Socket::send`]).
+        pub fn try_send(&self, buf: &[u8]) -> IoResult<usize> {
+            self.io.get_ref().send(buf)
+        }
+
+        /// Attempts to send a datagram to a destination without blocking.
+        ///
+        /// A single `sendto()`; see [`Self::try_send`] for partial sends.
+        pub fn try_send_to(&self, buf: &[u8], addr: &CanAddr) -> IoResult<usize> {
+            self.io.get_ref().send_to(buf, addr)
+        }
+
+        /// Attempts to receive a datagram without blocking.
+        pub fn try_recv(&self, buf: &mut [u8]) -> IoResult<crate::j1939::J1939Recv> {
+            self.io.get_ref().recv(buf)
+        }
+
+        /// Attempts to receive a datagram and address without blocking.
+        pub fn try_recv_from(
+            &self,
+            buf: &mut [u8],
+        ) -> IoResult<(crate::j1939::J1939Recv, CanAddr)> {
+            self.io.get_ref().recv_from(buf)
+        }
+
+        /// Enables or disables broadcast transmission.
+        pub fn set_broadcast(&self, broadcast: bool) -> IoResult<()> {
+            self.io.get_ref().set_broadcast(broadcast)
+        }
+
+        /// Gets whether broadcast transmission is enabled.
+        pub fn broadcast(&self) -> IoResult<bool> {
+            self.io.get_ref().broadcast()
+        }
+
+        /// Sets the priority for transmitted packets.
+        pub fn set_priority(&self, priority: u8) -> IoResult<()> {
+            self.io.get_ref().set_priority(priority)
+        }
+
+        /// Gets the transmit priority.
+        pub fn priority(&self) -> IoResult<u8> {
+            self.io.get_ref().priority()
+        }
+
+        /// Enables or disables promiscuous mode.
+        pub fn set_promiscuous(&self, promisc: bool) -> IoResult<()> {
+            self.io.get_ref().set_promiscuous(promisc)
+        }
+
+        /// Gets whether promiscuous mode is enabled.
+        pub fn promiscuous(&self) -> IoResult<bool> {
+            self.io.get_ref().promiscuous()
+        }
+
+        /// Enables or disables extended error queue reporting.
+        ///
+        /// See [`crate::j1939::J1939Socket::set_errqueue`].
+        pub fn set_errqueue(&self, errqueue: bool) -> IoResult<()> {
+            self.io.get_ref().set_errqueue(errqueue)
+        }
+
+        /// Gets whether error queue reporting is enabled.
+        pub fn errqueue(&self) -> IoResult<bool> {
+            self.io.get_ref().errqueue()
+        }
+
+        /// Reads one message from the socket error queue.
+        ///
+        /// See [`crate::j1939::J1939Socket::recv_err`]. An empty queue is
+        /// `WouldBlock` and is waited on. The kernel signals a queued error with
+        /// `EPOLLERR` only, not `EPOLLIN`, so this waits on [`Interest::ERROR`].
+        pub async fn recv_err(&self) -> IoResult<crate::j1939::J1939Errqueue> {
+            self.io
+                .async_io(Interest::ERROR, |inner| inner.recv_err())
+                .await
+        }
+
+        /// Gets the read timeout, if set.
+        pub fn read_timeout(&self) -> IoResult<Option<Duration>> {
+            self.io.get_ref().read_timeout()
+        }
+
+        /// Sets the read timeout.
+        pub fn set_read_timeout<D>(&self, duration: D) -> IoResult<()>
+        where
+            D: Into<Option<Duration>>,
+        {
+            self.io.get_ref().set_read_timeout(duration)
+        }
+
+        /// Gets the write timeout, if set.
+        pub fn write_timeout(&self) -> IoResult<Option<Duration>> {
+            self.io.get_ref().write_timeout()
+        }
+
+        /// Sets the write timeout.
+        pub fn set_write_timeout<D>(&self, duration: D) -> IoResult<()>
+        where
+            D: Into<Option<Duration>>,
+        {
+            self.io.get_ref().set_write_timeout(duration)
+        }
+
+        /// Sets packet filters.
+        pub fn set_filter(&self, filters: &[crate::j1939::J1939Filter]) -> IoResult<()> {
+            self.io.get_ref().set_filter(filters)
+        }
+
+        /// Clears packet filters.
+        pub fn clear_filter(&self) -> IoResult<()> {
+            self.io.get_ref().clear_filter()
+        }
+
+        /// Gets the locally bound address.
+        pub fn local_addr(&self) -> IoResult<CanAddr> {
+            self.io.get_ref().local_addr()
+        }
+
+        /// Gets the remote peer address, if connected.
+        pub fn peer_addr(&self) -> IoResult<CanAddr> {
+            self.io.get_ref().peer_addr()
+        }
+
+        /// Gets a reference to the inner synchronous socket.
+        ///
+        /// There is no `get_mut`: replacing the socket would change the
+        /// descriptor registered with the reactor (see `AsyncFd::register`).
+        pub fn get_ref(&self) -> &crate::j1939::J1939Socket {
+            self.io.get_ref()
+        }
+
+        /// Consumes the asynchronous wrapper and returns the inner socket.
+        pub fn into_inner(self) -> crate::j1939::J1939Socket {
+            self.io.into_inner()
+        }
+    }
+
+    impl SocketOptions for AsyncJ1939Socket {}
+
+    impl TryFrom<crate::j1939::J1939Socket> for AsyncJ1939Socket {
+        type Error = std::io::Error;
+
+        fn try_from(sock: crate::j1939::J1939Socket) -> std::result::Result<Self, Self::Error> {
+            Self::from_socket(sock)
+        }
+    }
+
+    impl AsRawFd for AsyncJ1939Socket {
+        fn as_raw_fd(&self) -> RawFd {
+            self.io.as_raw_fd()
+        }
+    }
+
+    impl AsFd for AsyncJ1939Socket {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.io.as_fd()
+        }
     }
 }
 

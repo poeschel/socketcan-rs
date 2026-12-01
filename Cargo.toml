@@ -30,6 +30,9 @@ Linux SocketCAN library. Send and receive CAN frames via CANbus on Linux.
 # "serde" - Serialization support for frames, errors, and interface
 #     configuration via serde
 #
+# "j1939" - SAE J1939 datagram sockets on the kernel's CAN_J1939 stack
+#     (plus tokio/smol wrappers when those features are enabled)
+#
 # "tokio" - Async/await support with tokio
 # "smol" - Async/await support for smol using async-io
 #
@@ -49,6 +52,8 @@ tokio = ["dep:tokio", "futures"]
 smol = ["dep:smol", "futures"]
 enumerate = ["dep:udev"]
 serde = ["dep:serde", "bitflags/serde"]
+# tokio's Mutex serializes the async J1939 sends
+j1939 = ["tokio?/sync"]
 
 [dependencies]
 embedded-can = "0.4"
@@ -63,7 +68,7 @@ thiserror = "2"
 socket2 = { version = "0.6", features = ["all"] }
 clap = { version = "4.6", optional = true }
 anyhow = { version = "1", optional = true }
-tokio = { version = "1", features = ["net"], optional = true }
+tokio = { version = "1.53.3", features = ["net"], optional = true }
 futures = { version = "0.3", optional = true }
 smol = { version = "2.0", optional = true }
 udev = { version = "0.9", optional = true }
@@ -103,6 +108,11 @@ path = "tests/serde.rs"
 required-features = ["serde"]
 
 [[test]]
+name = "j1939"
+path = "tests/j1939.rs"
+required-features = ["j1939"]
+
+[[test]]
 name = "cansocket-smol"
 path = "tests/cansocket-smol.rs"
 required-features = ["smol"]
@@ -115,6 +125,10 @@ required-features = ["dump"]
 name = "enumerate"
 # also queries each interface over netlink
 required-features = ["enumerate", "netlink"]
+
+[[example]]
+name = "j1939"
+required-features = ["j1939"]
 
 [[example]]
 name = "tokio_send"

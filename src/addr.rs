@@ -51,6 +51,24 @@ pub const J1939_IDLE_ADDR: u8 = libc::J1939_IDLE_ADDR;
 /// The highest node address usable for unicast (`J1939_MAX_UNICAST_ADDR`).
 pub const J1939_MAX_UNICAST_ADDR: u8 = libc::J1939_MAX_UNICAST_ADDR;
 
+/// PGN of the J1939 request message (`J1939_PGN_REQUEST`, 0x0EA00).
+pub const J1939_PGN_REQUEST: u32 = 0x0_ea00;
+
+/// PGN of the address-claimed message (`J1939_PGN_ADDRESS_CLAIMED`, 0x0EE00).
+pub const J1939_PGN_ADDRESS_CLAIMED: u32 = 0x0_ee00;
+
+/// PGN of the commanded-address message (`J1939_PGN_ADDRESS_COMMANDED`, 0x0FED8).
+pub const J1939_PGN_ADDRESS_COMMANDED: u32 = 0x0_fed8;
+
+/// Highest PDU1 PGN (`J1939_PGN_PDU1_MAX`).
+///
+/// A PGN at or below this value is PDU1: its PS byte must be zero when passed
+/// to the kernel. The destination address is carried separately.
+pub const J1939_PGN_PDU1_MAX: u32 = 0x3_ff00;
+
+/// Highest legal PGN (`J1939_PGN_MAX`, 18 bits).
+pub const J1939_PGN_MAX: u32 = 0x3_ffff;
+
 /// CAN socket address.
 ///
 /// This is the address for use with CAN sockets. It is simply an address to
@@ -63,10 +81,10 @@ pub const J1939_MAX_UNICAST_ADDR: u8 = libc::J1939_MAX_UNICAST_ADDR;
 /// libc.
 /// [ref](https://docs.rs/libc/latest/libc/struct.sockaddr_can.html)
 ///
-/// The J1939 and ISO-TP constructors below build an address for a socket of
-/// that protocol, which this crate does not open: its socket types speak
-/// `CAN_RAW`. See the *Other CAN protocols* section of the [crate
-/// documentation](crate) for what to do with such an address.
+/// The J1939 constructors below build an address for `J1939Socket` (feature `j1939`).
+/// The ISO-TP constructors build an address for a socket this crate does not
+/// open. See the *Other CAN protocols* section of the [crate
+/// documentation](crate).
 ///
 /// Equality and hashing consider only `can_family` and `can_ifindex`. The
 /// `can_addr` union (J1939 / ISO-TP fields) is not compared: there is no
@@ -90,11 +108,10 @@ impl CanAddr {
     /// Creates a new CAN J1939 socket address for the specified interface
     /// by index.
     ///
-    /// For a socket you open yourself with the `CAN_J1939` protocol — see the
-    /// *Other CAN protocols* section of the [crate documentation](crate).
-    /// Use [`J1939_NO_NAME`], [`J1939_NO_PGN`] and [`J1939_NO_ADDR`] for the
-    /// fields you mean to leave unspecified; zero is a valid value for all
-    /// three, so it does not mean "any".
+    /// For `J1939Socket` (feature `j1939`). Use [`J1939_NO_NAME`], [`J1939_NO_PGN`]
+    /// and [`J1939_NO_ADDR`] for the fields you mean to leave unspecified; zero
+    /// is a valid value for all three, so it does not mean "any". A socket
+    /// bound with no NAME and no source address cannot send.
     pub fn new_j1939(ifindex: u32, name: u64, pgn: u32, jaddr: u8) -> Self {
         let mut addr = Self::new(ifindex);
         addr.0.can_addr.j1939.name = name;

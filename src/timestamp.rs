@@ -55,6 +55,20 @@ pub const SOF_TIMESTAMPING_RAW_HARDWARE: u32 = libc::SOF_TIMESTAMPING_RAW_HARDWA
 /// Required for RX timestamps to actually appear in the ancillary data
 /// returned by `recvmsg()`.
 pub const SOF_TIMESTAMPING_OPT_CMSG: u32 = libc::SOF_TIMESTAMPING_OPT_CMSG;
+/// Number each transmit session; the key is reported as `ee_data` (`tskey`).
+///
+/// On a J1939 socket this is `J1939Errqueue::tskey`.
+pub const SOF_TIMESTAMPING_OPT_ID: u32 = libc::SOF_TIMESTAMPING_OPT_ID;
+/// Transmit timestamp when a packet is scheduled for sending.
+///
+/// On a J1939 socket: `J1939ErrqueueKind::TxSched`,
+/// for single-frame and ETP sessions (not TP).
+pub const SOF_TIMESTAMPING_TX_SCHED: u32 = libc::SOF_TIMESTAMPING_TX_SCHED;
+/// Transmit timestamp when a packet is acknowledged.
+///
+/// On a J1939 socket: `J1939ErrqueueKind::TxAck`,
+/// after the CAN echo (single frame) or the end-of-message ACK (TP/ETP).
+pub const SOF_TIMESTAMPING_TX_ACK: u32 = libc::SOF_TIMESTAMPING_TX_ACK;
 
 // --------------------------------------------------------------------------
 // ethtool constants / structs
