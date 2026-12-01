@@ -15,6 +15,7 @@ The change log for the Rust [socketcan](https://crates.io/crates/socketcan) libr
 - Added `Pgn`, an optional validated PGN helper (range and PDU1 PS-byte check, PF/PS/DP/EDP accessors)
 - Added the constants `J1939_PGN_REQUEST`, `J1939_PGN_ADDRESS_CLAIMED`, `J1939_PGN_ADDRESS_COMMANDED`, `J1939_PGN_PDU1_MAX`, `J1939_PGN_MAX`, `J1939_MAX_TP_PACKET_SIZE` (1785, also the broadcast limit) and `J1939_MAX_ETP_PACKET_SIZE`
 - Added `timestamp::SOF_TIMESTAMPING_OPT_ID`, `SOF_TIMESTAMPING_TX_SCHED` and `SOF_TIMESTAMPING_TX_ACK`
+- With `j1939`, added `tokio::J1939Socket` and `smol::J1939Socket`. Their `send`/`send_to` hand over the whole datagram even when the kernel takes a large non-blocking (ETP) send only in parts; `recv_err` wakes on the error queue
 
 ## [Version 4.0.0](https://github.com/socketcan-rs/socketcan-rs/compare/v3.6.2..v4.0.0)  (2026-09-05)
 

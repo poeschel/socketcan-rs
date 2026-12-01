@@ -172,6 +172,26 @@ fn test_j1939_filter_serde() {
     assert_eq!(filt, deserialized);
 }
 
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_async_tokio_j1939_socket() {
+    let Some(sock) = j1939_or_skip(socketcan::tokio::J1939Socket::new()) else {
+        return;
+    };
+    assert!(sock.broadcast().is_ok());
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn test_async_smol_j1939_socket() {
+    smol::block_on(async {
+        let Some(sock) = j1939_or_skip(socketcan::smol::J1939Socket::new()) else {
+            return;
+        };
+        assert!(sock.broadcast().is_ok());
+    });
+}
+
 #[cfg(feature = "vcan_tests")]
 fn vcan_addr(name: u64, pgn: u32, addr: u8) -> Option<CanAddr> {
     CanAddr::from_iface_j1939("vcan0", name, pgn, addr).ok()
@@ -254,6 +274,29 @@ fn test_vcan_j1939_roundtrip() {
         peer.j1939_addr(),
         rx.local_addr().expect("local").j1939_addr()
     );
+}
+
+#[cfg(all(feature = "vcan_tests", feature = "tokio"))]
+#[tokio::test]
+async fn test_vcan_j1939_tokio_recv_err_wakes() {
+    let Some(src) = vcan_addr(J1939_NO_NAME, J1939_NO_PGN, 0x82) else {
+        eprintln!("vcan0 interface not available, skipping");
+        return;
+    };
+    let sock = socketcan::tokio::J1939Socket::open_addr(&src).expect("socket");
+    sock.set_errqueue(true).expect("errqueue");
+    // Own SA/DA pair: tests run in parallel and the kernel rejects a
+    // second TP session between the same addresses with EBUSY.
+    // Unicast longer than one frame, with nobody to answer CTS.
+    let dest = vcan_addr(J1939_NO_NAME, 0xFECA, 0x21).expect("dest");
+    sock.send_to(&[0u8; 20], &dest).await.expect("send tp");
+
+    // Error-queue entries raise only EPOLLERR; recv_err must wake on it.
+    let errq = tokio::time::timeout(Duration::from_secs(8), sock.recv_err())
+        .await
+        .expect("recv_err did not wake on the error queue")
+        .expect("recv_err failed");
+    assert_eq!(errq.kind, socketcan::J1939ErrqueueKind::TxAbort);
 }
 
 #[cfg(feature = "vcan_tests")]
@@ -453,6 +496,57 @@ fn test_vcan_j1939_pdu1_with_ps_is_rejected() {
     assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 }
 
+/// A non-blocking socket accepts only part of a large ETP payload per call
+/// (bounded by the socket send buffer); the async wrappers must hand the
+/// kernel the rest, so one `send_to().await` moves the whole datagram.
+#[cfg(all(feature = "vcan_tests", feature = "tokio"))]
+#[tokio::test]
+async fn test_vcan_j1939_tokio_large_etp_send() {
+    let Some((tx, rx)) = vcan_pair(0xAC, 0xAD) else {
+        return;
+    };
+    let tx = socketcan::tokio::J1939Socket::from_socket(tx).expect("async tx");
+    let payload = pattern(300_000);
+    let dest = vcan_addr(J1939_NO_NAME, 0xEF00, 0xAD).expect("dest");
+    let rx_thread = std::thread::spawn(move || {
+        let mut buf = vec![0u8; 400_000];
+        let msg = rx.recv(&mut buf).expect("recv");
+        buf.truncate(msg.len);
+        buf
+    });
+    let sent = tokio::time::timeout(Duration::from_secs(20), tx.send_to(&payload, &dest))
+        .await
+        .expect("send timed out")
+        .expect("send");
+    assert_eq!(sent, payload.len());
+    assert_eq!(rx_thread.join().unwrap(), payload);
+}
+
+#[cfg(all(feature = "vcan_tests", feature = "smol"))]
+#[test]
+fn test_vcan_j1939_smol_large_etp_send() {
+    let Some((tx, rx)) = vcan_pair(0xAE, 0xAF) else {
+        return;
+    };
+    let payload = pattern(300_000);
+    let expected = payload.clone();
+    let rx_thread = std::thread::spawn(move || {
+        let mut buf = vec![0u8; 400_000];
+        let msg = rx.recv(&mut buf).expect("recv");
+        buf.truncate(msg.len);
+        buf
+    });
+    smol::block_on(async {
+        let tx = socketcan::smol::J1939Socket::from_socket(tx).expect("async tx");
+        let dest = vcan_addr(J1939_NO_NAME, 0xEF00, 0xAF).expect("dest");
+        assert_eq!(
+            tx.send_to(&payload, &dest).await.expect("send"),
+            payload.len()
+        );
+    });
+    assert_eq!(rx_thread.join().unwrap(), expected);
+}
+
 /// Dynamic addressing, as in the kernel's J1939 documentation: a socket bound
 /// to a NAME can only send once that NAME has claimed an address.
 #[cfg(feature = "vcan_tests")]
@@ -541,4 +635,47 @@ fn test_vcan_j1939_errqueue_tx_ack() {
         }
     }
     assert_eq!(keys[1], keys[0].wrapping_add(1), "tskey counts sessions");
+}
+
+#[cfg(all(feature = "vcan_tests", feature = "tokio"))]
+#[tokio::test]
+async fn test_vcan_j1939_tokio_connect_send() {
+    let Some((tx, rx)) = vcan_pair(0xB6, 0xB7) else {
+        return;
+    };
+    let tx = socketcan::tokio::J1939Socket::try_from(tx).expect("async tx");
+    tx.connect(&vcan_addr(J1939_NO_NAME, 0xEF00, 0xB7).expect("peer"))
+        .expect("connect");
+    tx.send(&[3, 2, 1]).await.expect("send");
+    let mut buf = [0u8; 8];
+    let msg = rx.recv(&mut buf).expect("recv");
+    assert_eq!(&buf[..msg.len], &[3, 2, 1]);
+}
+
+#[cfg(all(feature = "vcan_tests", feature = "smol"))]
+#[test]
+fn test_vcan_j1939_smol_bind_connect_send() {
+    let Some(_) = vcan_addr(J1939_NO_NAME, J1939_NO_PGN, 0xB8) else {
+        eprintln!("vcan0 interface not available, skipping");
+        return;
+    };
+    let rx = filtered_rx(
+        &vcan_addr(J1939_NO_NAME, J1939_NO_PGN, 0xB9).expect("rx"),
+        0xB8,
+    );
+    rx.set_filter(&[J1939Filter::from_addr(0xB8)])
+        .expect("rx filter");
+    rx.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("rx timeout");
+    smol::block_on(async {
+        let tx = socketcan::smol::J1939Socket::new().expect("async tx");
+        tx.bind(&vcan_addr(J1939_NO_NAME, J1939_NO_PGN, 0xB8).expect("src"))
+            .expect("bind");
+        tx.connect(&vcan_addr(J1939_NO_NAME, 0xEF00, 0xB9).expect("peer"))
+            .expect("connect");
+        tx.send(&[6, 6]).await.expect("send");
+    });
+    let mut buf = [0u8; 8];
+    let msg = rx.recv(&mut buf).expect("recv");
+    assert_eq!(&buf[..msg.len], &[6, 6]);
 }

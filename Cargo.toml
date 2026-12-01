@@ -52,7 +52,8 @@ tokio = ["dep:tokio", "futures"]
 smol = ["dep:smol", "futures"]
 enumerate = ["dep:udev"]
 serde = ["dep:serde", "bitflags/serde"]
-j1939 = []
+# tokio's Mutex serializes the async J1939 sends
+j1939 = ["tokio?/sync"]
 
 [dependencies]
 embedded-can = "0.4"

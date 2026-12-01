@@ -62,7 +62,8 @@
 //!
 //! While [`CanSocket`] and [`CanFdSocket`] speak `CAN_RAW` (reading and
 //! writing whole CAN frames), the optional **j1939** feature adds
-//! `J1939Socket`, a wrapper for Linux kernel SAE J1939 datagram sockets.
+//! `J1939Socket`, a wrapper for Linux kernel SAE J1939 datagram sockets
+//! (`tokio::J1939Socket` and `smol::J1939Socket` with the async features).
 //! Prefer it over opening a `CAN_J1939` socket by hand: it binds, sends and
 //! receives datagrams, reads the error queue, and reports a truncated
 //! transport-protocol payload.

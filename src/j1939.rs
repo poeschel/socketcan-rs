@@ -495,6 +495,21 @@ fn cmsg_extended_err(hdr: &libc::msghdr) -> Option<libc::sock_extended_err> {
     None
 }
 
+/// Advances the offset of a looped datagram send by `n` accepted bytes.
+///
+/// Used by the async wrappers. A zero-byte return with data left would loop
+/// forever, so it is reported as `WriteZero`.
+#[cfg(any(feature = "tokio", feature = "smol"))]
+pub(crate) fn advance_send(off: usize, n: usize, total: usize) -> IoResult<usize> {
+    if n == 0 && off < total {
+        return Err(IoError::new(
+            std::io::ErrorKind::WriteZero,
+            "J1939 send accepted no bytes",
+        ));
+    }
+    Ok(off + n)
+}
+
 /// Bytes copied from one J1939 datagram.
 ///
 /// `len` is the number of bytes written into the caller-supplied buffer. It is
@@ -808,7 +823,7 @@ impl J1939Socket {
     /// much as the socket send buffer allows (in practice about 85 KiB) and
     /// returns that count: the caller must send the rest of `buf` with
     /// further calls to the same destination, which continue the same
-    /// session.
+    /// session. The async wrappers do this for you.
     ///
     /// Fails with `EBADFD` if the socket has no source address,
     /// `EDESTADDRREQ` for a broadcast longer than the TP limit, and `EINVAL`
